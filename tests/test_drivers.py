@@ -25,6 +25,20 @@ def _fwd(p):
     return p.replace("\\", "/")
 
 
+def _rmtree(path):
+    """Remove a temp repo. Git's object files are read-only, and on Windows a plain
+    rmtree(ignore_errors=True) silently leaves the whole folder behind."""
+    import stat
+
+    def _clear_and_retry(func, p, _exc):
+        os.chmod(p, stat.S_IWRITE)
+        func(p)
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(path, onexc=_clear_and_retry)
+    else:
+        shutil.rmtree(path, onerror=_clear_and_retry)
+
+
 class Repo:
     def __init__(self, drivers=True):
         self.dir = tempfile.mkdtemp(prefix="keyedmerge-")
@@ -67,7 +81,7 @@ class Repo:
         assert r.returncode == 0, r.stderr
 
     def cleanup(self):
-        shutil.rmtree(self.dir, ignore_errors=True)
+        _rmtree(self.dir)
 
 
 def scenario(path, base, ours, theirs, attr=None, drivers=True, extra_files=None):
@@ -393,7 +407,7 @@ def test_driver_direct_decline_leaves_markers():
         with open(paths["ours"], encoding="utf-8") as fh:
             assert has_markers(fh.read())
     finally:
-        shutil.rmtree(d, ignore_errors=True)
+        _rmtree(d)
 
 
 # ---------------------------------------------------------------- post-merge resolver
