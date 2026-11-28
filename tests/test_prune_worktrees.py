@@ -42,8 +42,13 @@ class _Skipped(Exception):
 
 def _rmtree(path):
     def _clear_and_retry(func, p, _exc):
-        os.chmod(p, stat.S_IWRITE)
-        func(p)
+        # A file can vanish mid-walk (git's background maintenance drops its
+        # maintenance.lock), so a missing file is already removed, not an error.
+        try:
+            os.chmod(p, stat.S_IWRITE)
+            func(p)
+        except FileNotFoundError:
+            pass
     if sys.version_info >= (3, 12):
         shutil.rmtree(path, onexc=_clear_and_retry)
     else:
