@@ -171,6 +171,30 @@ added the same content line, or both sides minted the same label, version number
 Optional config goes in `.append-resolver.json` (see
 `examples/append-resolver.example.json`).
 
+### Shape 4 when the other side also edited something else
+
+A tail append rarely arrives alone. The other branch often also fixed a typo
+higher up, or flipped a status line from "open" to "done". Git merges that edit
+cleanly, but now the collapse proof can't match exactly, because the text above
+the conflict holds an edit this side never made. Without help, every such merge
+stops for a person even though nothing is in doubt.
+
+So the proof accepts that leftover difference, but only when every piece of it is
+the other side's own edit from the merge base, at lines this side left unchanged,
+strictly above the conflict. A difference anyone else made, or one next to the
+conflict, still declines.
+
+Two more guards:
+
+- **An edit hidden inside the append.** If a side also edits the last line before
+  its append, git folds that line into the conflict. Each side then looks like a
+  disjoint block, and keep-both would ship both the old and the edited line. The
+  resolver reads git's diff3 view of the conflict and declines when it replaces any
+  existing line.
+- **Separators.** When the file separates heading blocks with a `---` rule and
+  theirs starts straight on its heading, the rule is repeated between ours and
+  theirs, so the two blocks don't run together.
+
 ### Shape 5: the same fix, explained twice
 
 Two agents given overlapping tasks often find the same bug and write the same

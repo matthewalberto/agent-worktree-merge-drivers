@@ -540,6 +540,117 @@ def resolver_case(path, base, ours, theirs, want, expect=None):
         repo.cleanup()
 
 
+# ---------------------------------------------------------------- shape 4: clean edits elsewhere
+
+IDX_LINES = "".join("- [Note %d](note-%d.md) - index line number %d.\n" % (i, i, i)
+                    for i in range(1, 16))
+IDX = "# Notes index\n\n> A banner both sides leave alone.\n\n" + IDX_LINES
+IDX_OURS_ADD = "- [Retry budget](retry-budget.md) - how many retries a job gets.\n" \
+               "- [Log format](log-format.md) - one JSON object per line.\n"
+IDX_THEIRS_ADD = "- [Feature flags](feature-flags.md) - default off, removed after launch.\n"
+IDX_E3 = IDX.replace("index line number 3.", "an EDITED index line 3.")
+IDX_E9 = IDX.replace("index line number 9.", "an EDITED index line 9.")
+IDX_LAST = "- [Note 15](note-15.md) - index line number 15.\n"
+
+
+def test_tail_append_survives_ours_clean_edit_above():
+    resolver_case("index.md", IDX, IDX_E3 + IDX_OURS_ADD, IDX + IDX_THEIRS_ADD, "resolve",
+                  expect=IDX_E3 + IDX_OURS_ADD + IDX_THEIRS_ADD)
+
+
+def test_tail_append_survives_theirs_clean_edit_above():
+    resolver_case("index.md", IDX, IDX + IDX_OURS_ADD, IDX_E3 + IDX_THEIRS_ADD, "resolve",
+                  expect=IDX_E3 + IDX_OURS_ADD + IDX_THEIRS_ADD)
+
+
+def test_tail_append_survives_clean_edit_crlf():
+    crlf = lambda s: s.replace("\n", "\r\n")  # noqa: E731
+    resolver_case("index.md", crlf(IDX), crlf(IDX + IDX_OURS_ADD), crlf(IDX_E3 + IDX_THEIRS_ADD),
+                  "resolve", expect=crlf(IDX_E3 + IDX_OURS_ADD + IDX_THEIRS_ADD))
+
+
+def test_tail_append_survives_clean_edits_on_both_sides():
+    resolver_case("index.md", IDX, IDX_E3 + IDX_OURS_ADD, IDX_E9 + IDX_THEIRS_ADD, "resolve",
+                  expect=IDX_E3.replace("index line number 9.", "an EDITED index line 9.")
+                  + IDX_OURS_ADD + IDX_THEIRS_ADD)
+
+
+def test_tail_append_declines_overlapping_edit_above():
+    """The same line edited two ways is a second conflict region: decline."""
+    resolver_case("index.md", IDX, IDX_E3 + IDX_OURS_ADD,
+                  IDX.replace("index line number 3.", "a DIFFERENT edit of 3.") + IDX_THEIRS_ADD,
+                  "decline")
+
+
+def test_tail_append_clean_edit_does_not_excuse_shared_content():
+    shared = "- [Shared](shared.md) - added the same way by both sides.\n"
+    resolver_case("index.md", IDX, IDX_E3 + IDX_OURS_ADD + shared, IDX + IDX_THEIRS_ADD + shared,
+                  "decline")
+
+
+def test_tail_append_declines_edit_of_last_base_line():
+    """Theirs edits the line right above the append. Git folds it into the region, and a
+    plain keep-both would ship both the old and the edited line."""
+    resolver_case("index.md", IDX, IDX + IDX_OURS_ADD,
+                  IDX.replace(IDX_LAST, IDX_LAST.replace("number 15", "EDITED 15")) + IDX_THEIRS_ADD,
+                  "decline")
+
+
+def test_tail_append_declines_both_edit_last_base_line():
+    resolver_case("index.md", IDX,
+                  IDX.replace(IDX_LAST, IDX_LAST.replace("number 15", "OURS 15")) + IDX_OURS_ADD,
+                  IDX.replace(IDX_LAST, IDX_LAST.replace("number 15", "THEIRS 15")) + IDX_THEIRS_ADD,
+                  "decline")
+
+
+BLK_BASE = "# Tasks\n\n### T-1 - first task\nbody one\n---\n\n"
+BLK_OURS = "### T-2 - ours\nbody two\n"
+BLK_THEIRS = "### T-3 - theirs\nbody three\n"
+
+
+def test_tail_append_repeats_the_separator():
+    resolver_case("tasks.md", BLK_BASE, BLK_BASE + BLK_OURS, BLK_BASE + BLK_THEIRS, "resolve",
+                  expect=BLK_BASE + BLK_OURS + "---\n\n" + BLK_THEIRS)
+
+
+def test_tail_append_repeats_the_separator_crlf():
+    crlf = lambda s: s.replace("\n", "\r\n")  # noqa: E731
+    resolver_case("tasks.md", crlf(BLK_BASE), crlf(BLK_BASE + BLK_OURS), crlf(BLK_BASE + BLK_THEIRS),
+                  "resolve", expect=crlf(BLK_BASE + BLK_OURS + "---\n\n" + BLK_THEIRS))
+
+
+def test_tail_append_no_extra_separator_when_theirs_has_one():
+    resolver_case("tasks.md", BLK_BASE, BLK_BASE + BLK_OURS,
+                  BLK_BASE + "---\n\n" + BLK_THEIRS, "resolve",
+                  expect=BLK_BASE + BLK_OURS + "---\n\n" + BLK_THEIRS)
+
+
+def _resolver_module():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("resolver_under_test", RESOLVER)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_residual_proof_directly():
+    """The proof called on inputs an honest merge never produces, so each refusal runs."""
+    proof = _resolver_module()._residual_is_other_sides_clean_edits
+    base = ["a", "b", "c", "d", "e", "f"]
+    side = base + ["OURS"]
+    other = ["a", "B!", "c", "d", "e", "f", "THEIRS"]
+    # the other side's own hunk: accepted
+    assert proof(base, side, ["a", "B!", "c", "d", "e", "f", "OURS"], other, 6) is None
+    # a difference the other side never made: refused
+    assert proof(base, side, ["a", "X?", "c", "d", "e", "f", "OURS"], other, 6) is not None
+    # a difference right next to the region: refused
+    assert proof(base, side, ["a", "b", "c", "d", "e", "F!", "OURS"],
+                 ["a", "b", "c", "d", "e", "F!", "THEIRS"], 6) is not None
+    # a line this side itself changed from the base: refused
+    assert proof(base, ["a", "b2", "c", "d", "e", "f", "OURS"],
+                 ["a", "B!", "c", "d", "e", "f", "OURS"], other, 6) is not None
+
+
 # ---------------------------------------------------------------- shape 5: same code fix
 
 PY_BASE = "import os\nimport shutil\n\nD = os.environ.get('WORK', '.')\nprint(D)\n"

@@ -59,6 +59,17 @@ it), and any date label, `vN.N` version or spelled ordinal ("fourth") minted by
 both sides (a numbering collision needs a human). Shape 4 is tried only after
 shape 1 declines.
 
+The collapse proof also survives the other side's unrelated clean edit elsewhere
+in the file (git already merged it into the text above the region, so an exact
+collapse can't match). That leftover difference is accepted only when every piece
+of it is provably the other side's own base-to-side hunk, at lines this side left
+unchanged, strictly above the region. A second guard reads git's diff3 view of the
+region and declines when the region also REPLACES existing lines: an edit of the
+last line before the append gets folded into the region, and keep-both would ship
+both versions of it. When the file separates heading blocks with a `---` rule and
+theirs opens straight on its heading, that separator is repeated between the two
+blocks.
+
 Shape 5: the same code fix on both sides, with different comments (.py only)
 ----------------------------------------------------------------------------
 Two agents fixed the same bug with the same code and explained it in different
@@ -368,6 +379,100 @@ def _minted_keys(seg):
     return keys
 
 
+def _opcodes(a, b):
+    """difflib opcodes a->b, with the common head and tail trimmed first so a long file
+    with a few edits stays fast."""
+    import difflib
+    lo, n = 0, min(len(a), len(b))
+    while lo < n and a[lo] == b[lo]:
+        lo += 1
+    hi = 0
+    while hi < n - lo and a[len(a) - 1 - hi] == b[len(b) - 1 - hi]:
+        hi += 1
+    sm = difflib.SequenceMatcher(None, a[lo:len(a) - hi], b[lo:len(b) - hi], autojunk=False)
+    ops = [("equal", 0, lo, 0, lo)] if lo else []
+    for t, i1, i2, j1, j2 in sm.get_opcodes():
+        ops.append((t, i1 + lo, i2 + lo, j1 + lo, j2 + lo))
+    if hi:
+        ops.append(("equal", len(a) - hi, len(a), len(b) - hi, len(b)))
+    return ops
+
+
+def _residual_is_other_sides_clean_edits(base, side, coll, other, region_start):
+    """`coll` is one side's collapse (git's merged prefix + that side's region + tail);
+    `side` is that side's own blob. Return None when every side->coll difference is a
+    clean edit the OTHER side made, else a short reason. Inputs are lists of lines with
+    line endings stripped.
+
+    For each hunk of side->coll:
+      1. it lies strictly ABOVE the region (git fuses adjacent edits into the region,
+         so a hunk touching it is not "clean");
+      2. the lines it replaces sit in a stretch `side` left unchanged from the base,
+         which maps them to exact base positions;
+      3. base->other has a hunk at exactly those base positions producing exactly the
+         same new lines, so the difference is the other side's own edit.
+    Anything difflib aligns ambiguously fails 2 or 3 and declines.
+    """
+    side_from_base = [op for op in _opcodes(base, side) if op[0] == "equal"]
+    other_hunks = {}
+    for t, i1, i2, j1, j2 in _opcodes(base, other):
+        if t != "equal":
+            other_hunks[(i1, i2)] = other[j1:j2]
+    used = set()
+    for t, i1, i2, j1, j2 in _opcodes(side, coll):
+        if t == "equal":
+            continue
+        if j2 >= region_start or i2 >= len(side) - (len(coll) - region_start):
+            return "a difference touches or follows the region"
+        k = None
+        for _, bi1, _bi2, sj1, sj2 in side_from_base:
+            if sj1 <= i1 and i2 <= sj2 and (i1 < sj2 or i1 == i2):
+                k = (bi1 + (i1 - sj1), bi1 + (i2 - sj1))
+                break
+        if k is None:
+            return "line %d of this side's blob is not unchanged from the base" % (i1 + 1)
+        if k in used or other_hunks.get(k) != coll[j1:j2]:
+            return "the difference at line %d is not one of the other side's own hunks" % (j1 + 1)
+        used.add(k)
+    return None
+
+
+def _diff3_base_of_region(path):
+    """The base lines of the file's single conflict region, from `git merge-file --diff3`
+    on the three index stages, or None if that can't be produced."""
+    import tempfile
+    blobs = []
+    for st in (2, 1, 3):
+        r = subprocess.run(["git", "show", ":%d:%s" % (st, path)], capture_output=True)
+        if r.returncode != 0:
+            return None
+        blobs.append(r.stdout.replace(b"\r\n", b"\n"))
+    with tempfile.TemporaryDirectory(prefix="resolver-diff3-") as d:
+        names = []
+        for nm, data in zip(("ours", "base", "theirs"), blobs):
+            p = os.path.join(d, nm)
+            with open(p, "wb") as f:
+                f.write(data)
+            names.append(p)
+        r = subprocess.run(["git", "merge-file", "-p", "--diff3"] + names, capture_output=True)
+    out = r.stdout.decode("utf-8", "replace").splitlines()
+    opens = [i for i, ln in enumerate(out) if ln.startswith("<<<<<<<")]
+    bars = [i for i, ln in enumerate(out) if ln.startswith("|||||||")]
+    if len(opens) != 1 or len(bars) != 1:
+        return None
+    mid = next((i for i in range(bars[0] + 1, len(out)) if out[i] == "======="), None)
+    close = next((i for i in range(bars[0] + 1, len(out)) if out[i].startswith(">>>>>>>")), None)
+    if mid is None or close is None:
+        return None
+    o, b, t = out[opens[0] + 1:bars[0]], out[bars[0] + 1:mid], out[mid + 1:close]
+    # diff3 doesn't trim lines all three sides share (the default view does), so trim them.
+    while o and b and t and o[0] == b[0] == t[0]:
+        o, b, t = o[1:], b[1:], t[1:]
+    while o and b and t and o[-1] == b[-1] == t[-1]:
+        o, b, t = o[:-1], b[:-1], t[:-1]
+    return b
+
+
 def plan_tail_append(path):
     """Shape 4. Return the resolved text, or raise Unresolvable."""
     if stage_of(path) != {1, 2, 3}:
@@ -389,6 +494,19 @@ def plan_tail_append(path):
     if not any(ln.strip() for ln in ours) or not any(ln.strip() for ln in theirs):
         raise Unresolvable("%s: one side's block is empty" % path)
 
+    # The region must be a pure ADDITION on both sides. When a side also edits the last
+    # base line before its append, git folds that line into the region (ours holds the old
+    # line, theirs the edited one), and keep-both would ship both versions. git's diff3
+    # view names the base lines the region replaces; a true append replaces only blanks.
+    base_part = _diff3_base_of_region(path)
+    if base_part is None:
+        raise Unresolvable("%s: couldn't read the region's base side (diff3)" % path)
+    replaced = [ln for ln in base_part if ln.strip()]
+    if replaced:
+        raise Unresolvable("%s: the region also REPLACES %d base line(s) (e.g. %r); an edit "
+                           "of existing text, not a pure append" % (path, len(replaced),
+                                                                   replaced[0][:60]))
+
     # The two-sided collapse proof: the whole licence for keep-both.
     head_blob = run(["git", "show", "HEAD:%s" % path])
     merge_blob = run(["git", "show", "MERGE_HEAD:%s" % path])
@@ -397,10 +515,24 @@ def plan_tail_append(path):
     prefix = []
     for seg in segments[:idx]:
         prefix.extend(seg[1] if seg[0] == "text" else [])
-    if _norm(prefix + ours + tail) != _norm(head_blob.stdout.splitlines()):
-        raise Unresolvable("%s: collapsing to OURS doesn't reproduce HEAD's blob" % path)
-    if _norm(prefix + theirs + tail) != _norm(merge_blob.stdout.splitlines()):
-        raise Unresolvable("%s: collapsing to THEIRS doesn't reproduce MERGE_HEAD's blob" % path)
+    head_n = _norm(head_blob.stdout.splitlines())
+    merge_n = _norm(merge_blob.stdout.splitlines())
+    coll_ours = _norm(prefix + ours + tail)
+    coll_theirs = _norm(prefix + theirs + tail)
+    if coll_ours != head_n or coll_theirs != merge_n:
+        # The other side may also have made a clean edit elsewhere, which git merged into
+        # the prefix. Accept that only when every difference is provably the other side's
+        # own hunk, at a spot this side left untouched, above the region.
+        base_n = _norm(base_text(path).splitlines())
+        for side, coll, blob, other in (("OURS", coll_ours, head_n, merge_n),
+                                        ("THEIRS", coll_theirs, merge_n, head_n)):
+            if coll == blob:
+                continue
+            why = _residual_is_other_sides_clean_edits(base_n, blob, coll, other, len(prefix))
+            if why:
+                raise Unresolvable("%s: collapsing to %s doesn't reproduce its blob, and the "
+                                   "difference isn't the other side's clean edits (%s)"
+                                   % (path, side, why))
 
     def content(seg):
         return set(ln for ln in _norm(seg) if ln.strip() and not HRULE_RE.match(ln))
@@ -415,6 +547,19 @@ def plan_tail_append(path):
     collide = _minted_keys(ours) & _minted_keys(theirs)
     if collide:
         raise Unresolvable("%s: both sides mint the same identifier(s) %s" % (path, sorted(collide)))
+
+    # Keep both, ours first. When the file separates heading blocks with a `---` rule (the
+    # prefix ends with a rule and blanks) and theirs opens straight on its heading, plain
+    # keep-both would glue theirs onto ours' last line. Repeat the prefix's own separator:
+    # the LAST rule before ours plus the blank lines after it.
+    k = len(prefix)
+    while k and not prefix[k - 1].strip():
+        k -= 1
+    sep = prefix[k - 1:] if k else []
+    if (sep and HRULE_RE.match(sep[0].rstrip("\r\n"))
+            and theirs[0].startswith("#") and ours[-1].strip()
+            and not HRULE_RE.match(ours[-1].rstrip("\r\n"))):
+        return "".join(prefix + ours + sep + theirs + tail)
     return "".join(prefix + ours + theirs + tail)
 
 
@@ -669,7 +814,7 @@ def apply_plan(plan):
 
 DESCRIBE = {
     "entries": "new dated entries on both sides, kept both",
-    "tailappend": "disjoint tail append, kept both (collapse proof exact)",
+    "tailappend": "disjoint tail append, kept both (collapse proof holds)",
     "binary": "regenerated build output, took the later side",
     "derived": "generated file, rebuilt from the resolved source",
     "samecode": "same code on both sides, only comments differ, took ours",
