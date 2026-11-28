@@ -69,6 +69,20 @@ shared fix, not two rewrites of one comment), and the result must compile. Then
 ours is taken in every region. It declines on any code difference, a comment-only
 change on both sides, or a file that is not .py.
 
+Shape 6: both sides added new rows to one markdown table, mid-file
+------------------------------------------------------------------
+Each side inserted rows at the same spot in a table that has more content after
+it, so shape 4 (a true tail) doesn't apply. Keep both. When the rows around the
+region show the table runs newest first by date keys in the first cell
+(`2026-03-14`, `2026-03-14b`, or a six-digit YYMMDD key), the new rows are
+sorted newest first; otherwise ours then theirs. It declines on: a line that is
+not a table row, a
+region that doesn't sit inside a table, a column-count mismatch, the same row on
+both sides, a lettered or non-date first-cell key minted on both sides or already
+used in the file (a bare date may repeat), a line that isn't its side's own new
+row, and a base row removed or edited on BOTH sides. Shape 6 is tried only after
+shapes 1 and 4 decline.
+
 Config (optional): `.append-resolver.json` at the repo root, or --config PATH
     {
       "heading_style_files": ["docs/rules.md"],
@@ -404,6 +418,118 @@ def plan_tail_append(path):
     return "".join(prefix + ours + theirs + tail)
 
 
+TABLE_ROW_RE = re.compile(r"^\|.*\|\s*$")
+TABLE_SEP_RE = re.compile(r"^\|[\s:|-]+\|\s*$")
+ROW_KEY_RE = re.compile(r"^\|\s*([^|]*?)\s*\|")
+DATE_KEY_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}|\d{6})([a-z]*)$")
+BARE_DATE_RE = re.compile(r"^(?:\d{4}-\d{2}-\d{2}|\d{6})$")
+
+
+def _is_row(ln):
+    s = ln.rstrip("\r\n")
+    return bool(TABLE_ROW_RE.match(s)) and not TABLE_SEP_RE.match(s)
+
+
+def _cells(ln):
+    """Unescaped pipe count. A row with a different count would break the table."""
+    return len(re.findall(r"(?<!\\)\|", ln.rstrip("\r\n")))
+
+
+def _row_key(ln):
+    m = ROW_KEY_RE.match(ln.rstrip("\r\n"))
+    return m.group(1) if m else None
+
+
+def _date_order(key):
+    """Sort key for a date key: '2026-03-14ab' sorts after '2026-03-14z' (date, then letter
+    count, then letters). None when the key isn't a date."""
+    m = DATE_KEY_RE.match(key or "")
+    return (m.group(1), len(m.group(2)), m.group(2)) if m else None
+
+
+def plan_table_rows(path):
+    """Shape 6. Return the resolved text, or raise Unresolvable."""
+    if not path.endswith(".md"):
+        raise Unresolvable("%s: the table-row shape is for .md files only" % path)
+    if stage_of(path) != {1, 2, 3}:
+        raise Unresolvable("%s: not a plain content conflict on an existing file" % path)
+    segments = split_conflict_segments(read_text(path))
+    if segments is None:
+        raise Unresolvable("%s: conflict markers aren't the plain shape" % path)
+    if not any(s[0] == "conflict" for s in segments):
+        raise Unresolvable("%s: no conflict region found" % path)
+
+    blobs = {}
+    for name, rev in (("base", ":1:"), ("ours", "HEAD:"), ("theirs", "MERGE_HEAD:")):
+        r = run(["git", "show", rev + path])
+        if r.returncode != 0:
+            raise Unresolvable("%s: couldn't read the %s blob" % (path, name))
+        blobs[name] = set(_norm(r.stdout.splitlines()))
+    both_removed = [ln for ln in blobs["base"] - blobs["ours"] - blobs["theirs"] if _is_row(ln)]
+    if both_removed:
+        raise Unresolvable("%s: a table row was removed or edited on BOTH sides (%r); an "
+                           "edit/edit, not two inserts" % (path, both_removed[0][:60]))
+
+    text_rows = [ln for s in segments if s[0] == "text" for ln in s[1] if _is_row(ln)]
+    used_keys = set(k for k in map(_row_key, text_rows) if k)
+
+    def nearest(lines):
+        """Date order of the nearest data row, never reaching past the table's edge."""
+        for ln in lines:
+            if not TABLE_ROW_RE.match(ln.rstrip("\r\n")):
+                return None
+            if _is_row(ln):
+                return _date_order(_row_key(ln))
+        return None
+
+    out = []
+    for i, seg in enumerate(segments):
+        if seg[0] == "text":
+            out.extend(seg[1])
+            continue
+        _, ours, theirs = seg
+        if not ours or not theirs:
+            raise Unresolvable("%s: one side of a region is empty; not two inserts" % path)
+        for side, rows in (("ours", ours), ("theirs", theirs)):
+            bad = [ln for ln in rows if not _is_row(ln)]
+            if bad:
+                raise Unresolvable("%s: the %s side holds a non-table line (%r)"
+                                   % (path, side, bad[0].strip()[:60]))
+            for ln in _norm(rows):
+                if ln in blobs["base"] or ln not in blobs[side]:
+                    raise Unresolvable("%s: %s line %r is not a new row that side added"
+                                       % (path, side, ln[:60]))
+        prev = segments[i - 1][1][-1] if i > 0 and segments[i - 1][1] else ""
+        nxt = (segments[i + 1][1][0] if i + 1 < len(segments) and segments[i + 1][0] == "text"
+               and segments[i + 1][1] else "")
+        if not TABLE_ROW_RE.match(prev.rstrip("\r\n")):
+            raise Unresolvable("%s: the region doesn't follow a table row or header" % path)
+        if nxt.strip() and not TABLE_ROW_RE.match(nxt.rstrip("\r\n")):
+            raise Unresolvable("%s: the region is followed by a non-table line" % path)
+        width = _cells(prev)
+        if any(_cells(ln) != width for ln in ours + theirs):
+            raise Unresolvable("%s: a new row's column count differs from the table's" % path)
+        if set(_norm(ours)) & set(_norm(theirs)):
+            raise Unresolvable("%s: the same row is on both sides; keep-both would duplicate it"
+                               % path)
+        keys_o = [_row_key(ln) for ln in ours]
+        keys_t = [_row_key(ln) for ln in theirs]
+        for k in (set(keys_o) & set(keys_t)) | (set(keys_o + keys_t) & used_keys):
+            if not BARE_DATE_RE.match(k or ""):
+                raise Unresolvable("%s: row key %r is minted twice; a label clash needs a person"
+                                   % (path, k))
+        rows = ours + theirs
+        above = nearest(reversed(out))
+        below = nearest(segments[i + 1][1]) if nxt.strip() else None
+        orders = [_date_order(_row_key(ln)) for ln in rows]
+        newest_first = (below is not None and all(o is not None and o >= below for o in orders)
+                        and (above is None or above >= max(orders)))
+        if newest_first:
+            rows = sorted(rows, key=lambda ln: _date_order(_row_key(ln)), reverse=True)
+        out.extend(rows)
+    return "".join(out)
+
+
 def plan_binary_artifact(path):
     """Shape 2. Return 'ours' or 'theirs'."""
     stages = stage_of(path)
@@ -517,7 +643,12 @@ def classify_and_plan(paths, cfg):
                 try:
                     plan[path] = ("tailappend", plan_tail_append(path))
                 except Unresolvable as tail_exc:
-                    raise Unresolvable("%s; and not a pure tail append either: %s" % (entry_exc, tail_exc))
+                    try:
+                        plan[path] = ("tablerows", plan_table_rows(path))
+                    except Unresolvable as table_exc:
+                        raise Unresolvable("%s; and not a pure tail append either: %s; and not "
+                                           "new table rows on both sides either: %s"
+                                           % (entry_exc, tail_exc, table_exc))
         elif path.endswith(".py"):
             plan[path] = ("samecode", plan_same_code_fix(path))
         else:
@@ -527,7 +658,7 @@ def classify_and_plan(paths, cfg):
 
 def apply_plan(plan):
     for path, (kind, value) in plan.items():
-        if kind in ("entries", "tailappend", "samecode"):
+        if kind in ("entries", "tailappend", "samecode", "tablerows"):
             write_bytes_atomic(path, value.encode("utf-8"))
         elif kind == "binary":
             git(["checkout", "--%s" % value, "--", path])
@@ -542,6 +673,7 @@ DESCRIBE = {
     "binary": "regenerated build output, took the later side",
     "derived": "generated file, rebuilt from the resolved source",
     "samecode": "same code on both sides, only comments differ, took ours",
+    "tablerows": "new table rows on both sides, kept both",
 }
 
 

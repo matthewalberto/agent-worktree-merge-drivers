@@ -579,6 +579,67 @@ def test_same_code_fix_declines_non_python_file():
                   "// theirs\nlet b = 2;\nlet a = 1;\n", "decline")
 
 
+# ---------------------------------------------------------------- shape 6: table rows mid-file
+
+TB_HEAD = "# Service notes\n\n## Changes\n\n| Key | Change | Owner |\n|---|---|---|\n"
+TB_ROWS = "| 2026-03-10b | moved the queue to a new host | ops |\n| 2026-03-01a | first release | dev |\n"
+TB_TAIL = "\n## Contacts\n\nAsk in the team channel.\n"
+TB_BASE = TB_HEAD + TB_ROWS + TB_TAIL
+ROW_A = "| 2026-03-12a | added a health check | ops |\n"
+ROW_F = "| 2026-03-12f | raised the timeout | dev |\n"
+ROW_C = "| 2026-03-12c | pinned the runtime | dev |\n"
+TB_OURS = TB_HEAD + ROW_A + TB_ROWS + TB_TAIL
+TB_THEIRS = TB_HEAD + ROW_F + ROW_C + TB_ROWS + TB_TAIL
+
+
+def test_table_rows_newest_first():
+    resolver_case("notes.md", TB_BASE, TB_OURS, TB_THEIRS, "resolve",
+                  expect=TB_HEAD + ROW_F + ROW_C + ROW_A + TB_ROWS + TB_TAIL)
+
+
+def test_table_rows_crlf():
+    crlf = lambda s: s.replace("\n", "\r\n")  # noqa: E731
+    resolver_case("notes.md", crlf(TB_BASE), crlf(TB_OURS), crlf(TB_THEIRS), "resolve",
+                  expect=crlf(TB_HEAD + ROW_F + ROW_C + ROW_A + TB_ROWS + TB_TAIL))
+
+
+def test_table_rows_oldest_first_keeps_ours_then_theirs():
+    """A table that grows at the bottom, with a bare date on both sides (allowed)."""
+    head = "## Ideas\n\n| Date | Idea | Size |\n|---|---|---|\n| 2026-03-01 | a CLI flag | S |\n"
+    tail = "\n## Shipped\n\n| Date | What |\n|---|---|\n| 2026-02-01 | v1 |\n"
+    ours_row = "| 2026-03-05 | a config file | M |\n"
+    theirs_row = "| 2026-03-05 | a plugin hook | L |\n"
+    resolver_case("ideas.md", head + tail, head + ours_row + tail, head + theirs_row + tail,
+                  "resolve", expect=head + ours_row + theirs_row + tail)
+
+
+def test_table_rows_declines_same_lettered_key_both_sides():
+    resolver_case("notes.md", TB_BASE, TB_OURS,
+                  TB_HEAD + ROW_A.replace("added a health check", "something else") + TB_ROWS + TB_TAIL,
+                  "decline")
+
+
+def test_table_rows_declines_key_already_in_table():
+    resolver_case("notes.md", TB_BASE, TB_OURS,
+                  TB_HEAD + "| 2026-03-10b | a second 2026-03-10b | dev |\n" + TB_ROWS + TB_TAIL, "decline")
+
+
+def test_table_rows_declines_non_row_line():
+    resolver_case("notes.md", TB_BASE, TB_OURS,
+                  TB_HEAD + ROW_F + "a stray line of prose\n" + TB_ROWS + TB_TAIL, "decline")
+
+
+def test_table_rows_declines_row_edited_both_sides():
+    resolver_case("notes.md", TB_BASE, TB_BASE.replace("first release", "first release, edited by us"),
+                  TB_BASE.replace("first release", "first release, edited by them"), "decline")
+
+
+def test_table_rows_declines_column_count_mismatch():
+    resolver_case("notes.md", TB_BASE, TB_OURS,
+                  TB_HEAD + "| 2026-03-12f | raised the timeout | dev | extra |\n" + TB_ROWS + TB_TAIL,
+                  "decline")
+
+
 # ---------------------------------------------------------------- hand JSON resolution
 
 def test_merge_json_records_cli():

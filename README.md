@@ -148,6 +148,8 @@ that are always resolved the same way:
    give back that side's committed file exactly.
 5. **The same code fix on both sides, with different comments** (Python files).
    See below.
+6. **Both sides added new rows to one markdown table in the middle of a file.**
+   See below.
 
 Run it after a merge stops:
 
@@ -187,6 +189,30 @@ The resolver checks that for you, for `.py` files only:
 - The result must compile.
 
 Then it takes ours. It declines on any code difference at all.
+
+### Shape 6: new rows in a table that isn't at the end of the file
+
+A decisions table or a changelog table often sits under a heading with more
+sections after it. Two agents each add a row at the top, and git stops. The
+`keyedtable` driver handles this when the whole file is registered, but most
+files with a table in them are mostly prose, and those are better left on the
+default merge (see "When not to use a keyed driver"). This shape catches them
+after the fact.
+
+It keeps both sides' rows. If the rows just above and below the conflict show the
+table runs newest first by a date key in the first cell (`2026-03-14`,
+`2026-03-14b`, or a six-digit `YYMMDD` key), the new rows are sorted newest
+first. Otherwise it writes ours then theirs.
+
+It declines when:
+
+- a line in the conflict isn't a table row, or the conflict isn't inside a table
+- a new row has a different number of columns from the table
+- the same row, or the same lettered or non-date key, is on both sides, or a new
+  row reuses a key already in the file (a bare date may repeat)
+- a line isn't a row that its own side added
+- an existing row was removed or edited on both sides (that is an edit/edit, not
+  two inserts)
 
 ## When not to use a keyed driver
 
