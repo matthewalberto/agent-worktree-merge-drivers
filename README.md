@@ -133,7 +133,7 @@ yet, that driver stays unset and git falls back to a normal merge.
 
 ## The post-merge resolver
 
-Some conflicts still reach you. `resolve_append_conflicts.py` handles four shapes
+Some conflicts still reach you. `resolve_append_conflicts.py` handles a few shapes
 that are always resolved the same way:
 
 1. **Both sides added new dated entries at the same spot** in a log, and the
@@ -146,6 +146,8 @@ that are always resolved the same way:
 4. **Both sides appended a disjoint block at the end** of a notes file. Nothing is
    parsed. It proves nothing is lost: collapsing the conflict to each side must
    give back that side's committed file exactly.
+5. **The same code fix on both sides, with different comments** (Python files).
+   See below.
 
 Run it after a merge stops:
 
@@ -166,6 +168,25 @@ added the same content line, or both sides minted the same label, version number
 
 Optional config goes in `.append-resolver.json` (see
 `examples/append-resolver.example.json`).
+
+### Shape 5: the same fix, explained twice
+
+Two agents given overlapping tasks often find the same bug and write the same
+line to fix it, each with its own comment above it. Git sees two different
+comments in one place and stops. The code is identical, so the answer is always
+"take either side", but someone still has to read both to be sure.
+
+The resolver checks that for you, for `.py` files only:
+
+- It runs Python's tokenizer over the whole file collapsed to each side. Comments
+  and blank lines are dropped. Strings and indentation are kept, so a `#` inside a
+  string still counts as code. The two token streams must be identical.
+- Both sides must have changed code against the merge base. If neither did, the
+  conflict is two rewrites of one comment, and which wording to keep is a person's
+  call.
+- The result must compile.
+
+Then it takes ours. It declines on any code difference at all.
 
 ## When not to use a keyed driver
 

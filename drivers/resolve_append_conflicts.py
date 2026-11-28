@@ -7,7 +7,7 @@ EVERY one of them matches a shape below exactly, it resolves them all and stages
 the results. If even one path doesn't match, it changes NOTHING and exits 1, so you
 resolve by hand exactly as you would have anyway.
 
-This is not a general "resolve conflicts smartly" tool. It recognises four shapes
+This is not a general "resolve conflicts smartly" tool. It recognises a few shapes
 and refuses everything else.
 
 Shape 1: both sides inserted NEW dated entries at the same spot
@@ -58,6 +58,16 @@ separators, any content line present on BOTH sides (keep-both would duplicate
 it), and any date label, `vN.N` version or spelled ordinal ("fourth") minted by
 both sides (a numbering collision needs a human). Shape 4 is tried only after
 shape 1 declines.
+
+Shape 5: the same code fix on both sides, with different comments (.py only)
+----------------------------------------------------------------------------
+Two agents fixed the same bug with the same code and explained it in different
+comments. Python's tokenizer runs over the whole file collapsed to each side, with
+comments and blank lines dropped and strings and indentation kept. The token
+streams must be identical, the code must differ from the merge base (so this is a
+shared fix, not two rewrites of one comment), and the result must compile. Then
+ours is taken in every region. It declines on any code difference, a comment-only
+change on both sides, or a file that is not .py.
 
 Config (optional): `.append-resolver.json` at the repo root, or --config PATH
     {
@@ -445,6 +455,50 @@ def plan_derived_file(path, all_paths, cfg):
     return derived_resolved
 
 
+def _py_code_tokens(text, path, side):
+    """(type, string) of every token except COMMENT and NL: the code, comments gone."""
+    import io
+    import tokenize
+    toks = []
+    try:
+        for t in tokenize.generate_tokens(io.StringIO(text).readline):
+            if t.type in (tokenize.COMMENT, tokenize.NL):
+                continue
+            toks.append((t.type, t.string.replace("\r\n", "\n")))
+    except (tokenize.TokenError, IndentationError, SyntaxError) as exc:
+        raise Unresolvable("%s: the %s side does not tokenize (%s)" % (path, side, exc))
+    return toks
+
+
+def plan_same_code_fix(path):
+    """Shape 5. Return the file with ours taken in every region, or raise Unresolvable."""
+    if not path.endswith(".py"):
+        raise Unresolvable("%s: the same-code-fix shape is for .py files only" % path)
+    if stage_of(path) != {1, 2, 3}:
+        raise Unresolvable("%s: not a plain content conflict on an existing file" % path)
+    segments = split_conflict_segments(read_text(path))
+    if segments is None:
+        raise Unresolvable("%s: conflict markers aren't the plain shape" % path)
+    if not any(s[0] == "conflict" for s in segments):
+        raise Unresolvable("%s: no conflict region found" % path)
+    ours_text = "".join(ln for s in segments for ln in s[1])
+    theirs_text = "".join(ln for s in segments for ln in (s[1] if s[0] == "text" else s[2]))
+    ours_toks = _py_code_tokens(ours_text, path, "ours")
+    if ours_toks != _py_code_tokens(theirs_text, path, "theirs"):
+        raise Unresolvable("%s: the two sides' code differs, not only their comments" % path)
+    # Git usually aligns the shared new code line itself, so the region holds only the two
+    # comments. What separates "same fix, two comments" from "two rewrites of one comment"
+    # is whether the sides changed any code against the base at all.
+    if _py_code_tokens(base_text(path), path, "base") == ours_toks:
+        raise Unresolvable("%s: neither side changed code, only comments; which wording to "
+                           "keep is a human call" % path)
+    try:
+        compile(ours_text, path, "exec")
+    except SyntaxError as exc:
+        raise Unresolvable("%s: the resolved file does not compile (%s)" % (path, exc))
+    return ours_text
+
+
 def style_for(path, cfg):
     return HEADING_STYLE if path in cfg["heading_style_files"] else BULLET_STYLE
 
@@ -464,6 +518,8 @@ def classify_and_plan(paths, cfg):
                     plan[path] = ("tailappend", plan_tail_append(path))
                 except Unresolvable as tail_exc:
                     raise Unresolvable("%s; and not a pure tail append either: %s" % (entry_exc, tail_exc))
+        elif path.endswith(".py"):
+            plan[path] = ("samecode", plan_same_code_fix(path))
         else:
             raise Unresolvable("%s: doesn't match a known safe shape" % path)
     return plan
@@ -471,7 +527,7 @@ def classify_and_plan(paths, cfg):
 
 def apply_plan(plan):
     for path, (kind, value) in plan.items():
-        if kind in ("entries", "tailappend"):
+        if kind in ("entries", "tailappend", "samecode"):
             write_bytes_atomic(path, value.encode("utf-8"))
         elif kind == "binary":
             git(["checkout", "--%s" % value, "--", path])
@@ -485,6 +541,7 @@ DESCRIBE = {
     "tailappend": "disjoint tail append, kept both (collapse proof exact)",
     "binary": "regenerated build output, took the later side",
     "derived": "generated file, rebuilt from the resolved source",
+    "samecode": "same code on both sides, only comments differ, took ours",
 }
 
 

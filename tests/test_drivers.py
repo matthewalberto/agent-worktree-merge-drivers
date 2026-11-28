@@ -518,6 +518,67 @@ def test_resolver_tail_append_declines_minted_ordinal():
         repo.cleanup()
 
 
+def resolver_case(path, base, ours, theirs, want, expect=None):
+    """Plain git merge (no drivers), then the resolver. want is 'resolve' or 'decline'.
+    A decline must exit 1 and leave the conflicted file byte for byte as it was."""
+    repo, rc = scenario(path, base, ours, theirs, drivers=False)
+    try:
+        assert rc != 0, "git merged cleanly, so nothing was tested"
+        before = repo.read(path)
+        r = run_resolver(repo)
+        if want == "resolve":
+            assert r.returncode == 0, r.stderr
+            out = repo.read(path)
+            assert not has_markers(out)
+            if expect is not None:
+                assert out == expect, out
+            assert repo.git("diff", "--name-only", "--diff-filter=U").stdout.strip() == ""
+        else:
+            assert r.returncode == 1, r.stderr
+            assert repo.read(path) == before
+    finally:
+        repo.cleanup()
+
+
+# ---------------------------------------------------------------- shape 5: same code fix
+
+PY_BASE = "import os\nimport shutil\n\nD = os.environ.get('WORK', '.')\nprint(D)\n"
+PY_FIX = "__import__('atexit').register(shutil.rmtree, D, True)\n"
+PY_OURS = PY_BASE.replace("print(D)\n", "# ours: clean up the work folder at exit\n" + PY_FIX + "print(D)\n")
+PY_THEIRS = PY_BASE.replace("print(D)\n", "# theirs: remove it even when a run fails\n" + PY_FIX + "print(D)\n")
+
+
+def test_same_code_fix_takes_ours():
+    resolver_case("pkg/mod.py", PY_BASE, PY_OURS, PY_THEIRS, "resolve", expect=PY_OURS)
+
+
+def test_same_code_fix_crlf():
+    crlf = lambda s: s.replace("\n", "\r\n")  # noqa: E731
+    resolver_case("pkg/mod.py", crlf(PY_BASE), crlf(PY_OURS), crlf(PY_THEIRS), "resolve",
+                  expect=crlf(PY_OURS))
+
+
+def test_same_code_fix_declines_code_difference():
+    resolver_case("pkg/mod.py", PY_BASE, PY_OURS, PY_THEIRS.replace("D, True", "D, False"), "decline")
+
+
+def test_same_code_fix_declines_hash_inside_a_string():
+    """A '#' line inside a triple-quoted string is a STRING token, not a comment."""
+    base = "S = '''\n# a\n'''\n"
+    resolver_case("pkg/mod.py", base, base.replace("# a", "# b") + "x = 1\n",
+                  base.replace("# a", "# c") + "x = 1\n", "decline")
+
+
+def test_same_code_fix_declines_comment_only_rewrites():
+    resolver_case("pkg/mod.py", "# old comment\nx = 1\n", "# ours wording\nx = 1\n",
+                  "# theirs wording\nx = 1\n", "decline")
+
+
+def test_same_code_fix_declines_non_python_file():
+    resolver_case("pkg/mod.js", "let a = 1;\n", "// ours\nlet b = 2;\nlet a = 1;\n",
+                  "// theirs\nlet b = 2;\nlet a = 1;\n", "decline")
+
+
 # ---------------------------------------------------------------- hand JSON resolution
 
 def test_merge_json_records_cli():
