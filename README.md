@@ -289,7 +289,7 @@ the tests are decline cases, because the decline path is the part that matters.
 The worktree sweep tests make real locked worktrees, delete their folders, and run
 the script; they skip when PowerShell isn't installed.
 
-Needs Python 3.9+ and git 2.28+. No other dependencies.
+Needs Python 3.10+ and git 2.28+. No other dependencies.
 
 ## License
 

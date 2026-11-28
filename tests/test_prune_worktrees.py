@@ -59,7 +59,9 @@ def _dead_pid():
 
 class Repo:
     def __init__(self):
-        self.top = tempfile.mkdtemp(prefix="prune-wt-")
+        # realpath: git records the resolved path (/private/var on macOS, the long
+        # name for a Windows 8.3 temp path such as RUNNER~1), so compare against it.
+        self.top = os.path.realpath(tempfile.mkdtemp(prefix="prune-wt-"))
         self.dir = os.path.join(self.top, "repo")
         os.makedirs(self.dir)
         self.git("init", "-q", "-b", "main")
