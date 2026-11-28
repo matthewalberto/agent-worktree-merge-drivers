@@ -56,6 +56,7 @@ It declines when:
 | `drivers/merge_json_records.py` | Resolves an already-conflicted JSON file from the index stages. |
 | `install.py` | Configures the drivers in `.git/config`, with a capability probe. |
 | `tools/prune_dead_locked_worktrees.ps1` | Clears locked worktree records left by agent runs that died. |
+| `tools/next_work_item.py` | Picks the next work-queue item that no other agent's worktree branch has claimed. Read-only. |
 | `examples/` | Sample `.gitattributes`, JSON spec and resolver config. |
 | `tests/` | End-to-end tests against real temp git repos. |
 
@@ -262,6 +263,70 @@ pwsh -File tools/prune_dead_locked_worktrees.ps1 -Repo ../other-repo
 `-BranchPattern` changes which branches it may delete (default `worktree-agent-*`).
 It runs in Windows PowerShell 5.1 and PowerShell 7 on any OS.
 
+## Claiming work across parallel sessions
+
+Several agent sessions often take items from one shared queue file. Each session
+reads the queue, sees the same top item, and two of them start on it. Or they take
+two halves of one piece of work, say the rename and the redirects for the same
+page, and collide when they merge.
+
+**Why it matters:** the merge drivers make parallel work merge cleanly, but they
+can't undo two sessions doing the same work. Picking only unclaimed items stops
+the duplicate before it starts.
+
+`tools/next_work_item.py` checks what every other unmerged worktree branch is
+already doing before a session picks an item. It never writes anything (no queue
+edits, no commits, no refs), so it is safe to run at any time.
+
+The queue is a CSV file, or a JSON list of objects. Each item has a key, and
+optionally a parent, links and a status:
+
+```
+key,parent,links,status,title
+DOC-2,,,todo,Write the install guide
+DOC-3,DOC-2,,todo,Screenshots for the install guide
+DOC-4,,DOC-5,todo,Rename the config page
+DOC-5,,DOC-6,todo,Fix links to the config page
+DOC-6,,,todo,Redirect the old config URL
+```
+
+A branch claims an item in any of these ways:
+
+- **Work path.** It changes a file under `work/<key>/` or `work/<key>.<ext>`. This
+  comes from the branch's diff, so doing the work is the claim.
+- **Commit trailer.** A commit on the branch has a line `Claims: DOC-3, DOC-4`.
+  Use it to claim an item before any file exists.
+- **Claims file.** `--claims-file claims.csv` lists `key,by` rows by hand, for work
+  that happens outside git.
+- **Queue status.** An item marked `in-progress` in the queue is in flight.
+
+A branch already merged into the base or into the current branch is ignored, so a
+finished sibling stops blocking. A path or trailer only counts if the branch added
+it relative to both the base and the current branch, so a sibling that merged
+your branch does not block your own items.
+
+Items linked by `parent` or `links` form one **family**, joined through any chain
+of links. If any member is in flight, the whole family is skipped. Above, a claim
+on DOC-6 also blocks DOC-5 and DOC-4, so no second session starts on the same page.
+
+```sh
+python tools/next_work_item.py                 # the next available item
+python tools/next_work_item.py --list          # every available item
+python tools/next_work_item.py --json          # next, available, skipped with reasons
+python tools/next_work_item.py --queue tasks.json --base develop --work-dir docs/work
+```
+
+Each skipped item comes with a reason, such as `claimed by branch agent-a (changed
+work/DOC-3/draft.md)` or `family of DOC-6, claimed by branch agent-c (Claims:
+trailer)`. Columns, statuses, the trailer word and the work folder are all flags
+(`--help`). By default it checks branches checked out in a worktree;
+`--all-branches` checks every local branch. Exit code 0 means an item is
+available, 1 means none is, 2 is an error.
+
+It reads, it does not lock. Two sessions that run it at the same moment can still
+pick the same item, so make the claim (a first commit with the trailer) right
+after picking.
+
 ## When not to use a keyed driver
 
 Before you register a file, check how much of it is rows. On a file that's mostly
@@ -281,13 +346,16 @@ python -m pip install pytest
 python -m pytest -q
 ```
 
-Or without pytest: `python tests/test_drivers.py` and `python tests/test_prune_worktrees.py`.
+Or without pytest: `python tests/test_drivers.py`, `python tests/test_prune_worktrees.py`
+and `python tests/test_next_work_item.py`.
 
 Each test builds a throwaway git repo, makes two branches that append to the same
 file, merges them with the drivers installed, and checks the result. About half
 the tests are decline cases, because the decline path is the part that matters.
 The worktree sweep tests make real locked worktrees, delete their folders, and run
-the script; they skip when PowerShell isn't installed.
+the script; they skip when PowerShell isn't installed. The work-claiming tests
+build worktree branches that claim items by path and by trailer, merge one of
+them, and check which items come back available and why.
 
 Needs Python 3.10+ and git 2.28+. No other dependencies.
 
