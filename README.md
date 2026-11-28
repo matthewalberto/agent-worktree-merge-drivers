@@ -55,8 +55,9 @@ It declines when:
 | `drivers/resolve_append_conflicts.py` | A post-merge resolver for a few conflict shapes that are always resolved the same way by hand. All or nothing. |
 | `drivers/merge_json_records.py` | Resolves an already-conflicted JSON file from the index stages. |
 | `install.py` | Configures the drivers in `.git/config`, with a capability probe. |
+| `tools/prune_dead_locked_worktrees.ps1` | Clears locked worktree records left by agent runs that died. |
 | `examples/` | Sample `.gitattributes`, JSON spec and resolver config. |
-| `tests/test_drivers.py` | End-to-end tests against real temp git repos. |
+| `tests/` | End-to-end tests against real temp git repos. |
 
 ## Kinds
 
@@ -238,6 +239,29 @@ It declines when:
 - an existing row was removed or edited on both sides (that is an edit/edit, not
   two inserts)
 
+## Sweeping dead-locked agent worktrees
+
+Claude Code can run a subagent in its own worktree (`isolation: worktree`). It
+locks that worktree with a reason like `claude agent agent-<id> (pid 1234)`. If
+the process dies before it unlocks, and the folder is later deleted, the record
+and its `worktree-agent-*` branch stay in your repo forever. `git worktree prune`
+never removes a locked entry, even when its folder is gone.
+
+`tools/prune_dead_locked_worktrees.ps1` unlocks and prunes a record only when its
+folder is missing AND the lock names a pid that is no longer running. A lock with
+no pid, or a live pid, is left alone. It then deletes the branch with
+`git branch -d`, which refuses a branch with unmerged commits, so any real work
+survives and is reported.
+
+```sh
+powershell -File tools/prune_dead_locked_worktrees.ps1 -DryRun    # list what it would do
+powershell -File tools/prune_dead_locked_worktrees.ps1             # do it
+pwsh -File tools/prune_dead_locked_worktrees.ps1 -Repo ../other-repo
+```
+
+`-BranchPattern` changes which branches it may delete (default `worktree-agent-*`).
+It runs in Windows PowerShell 5.1 and PowerShell 7 on any OS.
+
 ## When not to use a keyed driver
 
 Before you register a file, check how much of it is rows. On a file that's mostly
@@ -257,11 +281,13 @@ python -m pip install pytest
 python -m pytest -q
 ```
 
-Or without pytest: `python tests/test_drivers.py`.
+Or without pytest: `python tests/test_drivers.py` and `python tests/test_prune_worktrees.py`.
 
 Each test builds a throwaway git repo, makes two branches that append to the same
 file, merges them with the drivers installed, and checks the result. About half
 the tests are decline cases, because the decline path is the part that matters.
+The worktree sweep tests make real locked worktrees, delete their folders, and run
+the script; they skip when PowerShell isn't installed.
 
 Needs Python 3.9+ and git 2.28+. No other dependencies.
 
